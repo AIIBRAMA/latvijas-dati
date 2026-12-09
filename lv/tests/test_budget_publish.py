@@ -2,9 +2,6 @@
 import copy
 import hashlib
 import json
-import os
-import shutil
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -221,36 +218,23 @@ class PublishTests(unittest.TestCase):
 
 
 class SyncEntrypointTests(unittest.TestCase):
-    @unittest.skipUnless(shutil.which('npm'), 'npm required for shell entrypoint test')
-    def test_common_sync_stops_at_failed_converter_and_preserves_xlsx_command(self):
+    def test_common_sync_runs_every_step_in_order_and_preserves_single_commands(self):
         package = json.loads((REPO / 'package.json').read_text(encoding='utf-8'))
         self.assertEqual(package['scripts']['sync:xlsx'], 'python3 lv/scripts/sync_xlsx.py')
-        expected = ['lv/scripts/sync_catalog.py', 'lv/scripts/sync_xlsx.py',
-                    'lv/scripts/publish_budget_estimates.py', 'lv/scripts/sync_annual_xlsx.py',
-                    'lv/scripts/sync_csv_preview.py', 'lv/scripts/sync_reviewed_xlsx.py', 'lv/scripts/sync_treasury_sheets.py',
-                    'lv/scripts/sync_treasury_monthly.py', 'lv/scripts/sync_other_csv.py', 'lv/scripts/sync_first_preview.py',
-                    'lv/scripts/sync_second_preview.py', 'lv/scripts/sync_iub_notices.py']
         self.assertEqual(package['scripts']['sync:csv'], 'python3 lv/scripts/sync_csv_preview.py')
-        self.assertIn('lv/scripts/sync_csv_preview.py --allow-standby', package['scripts']['sync'])
-        self.assertIn("lv/scripts/sync_reviewed_xlsx.py --allow-standby", package["scripts"]["sync"])
-        self.assertIn("lv/scripts/sync_treasury_monthly.py --allow-standby", package["scripts"]["sync"])
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / 'package.json').write_text(json.dumps(package), encoding='utf-8')
-            fake = root / 'python3'
-            fake.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$SYNC_TEST_LOG"\n'
-                            'if [ "$1" = "$SYNC_TEST_FAIL" ]; then exit 17; fi\n', encoding='utf-8')
-            fake.chmod(0o700)
-            log = root / 'calls.txt'
-            for failure, called in [(script, expected[:i + 1]) for i, script in enumerate(expected)] + [('', expected)]:
-                log.unlink(missing_ok=True)
-                env = {**os.environ, 'PATH': str(root) + os.pathsep + os.environ.get('PATH', ''),
-                       'SYNC_TEST_LOG': str(log), 'SYNC_TEST_FAIL': failure}
-                result = subprocess.run(['npm', 'run', 'sync', '--silent'], cwd=root, env=env,
-                                        capture_output=True, text=True, timeout=30)
-                with self.subTest(failure=failure):
-                    self.assertEqual(result.returncode, 17 if failure else 0)
-                    self.assertEqual(log.read_text(encoding='utf-8').splitlines(), called)
+        self.assertEqual(package['scripts']['sync'], 'python3 lv/scripts/sync_all.py')
+        sys.path.insert(0, str(SCRIPTS))
+        try:
+            import sync_all
+        finally:
+            sys.path.pop(0)
+        expected = ['sync_catalog.py', 'sync_xlsx.py', 'publish_budget_estimates.py', 'sync_annual_xlsx.py',
+                    'sync_csv_preview.py', 'sync_reviewed_xlsx.py', 'sync_treasury_sheets.py',
+                    'sync_treasury_monthly.py', 'sync_other_csv.py', 'sync_first_preview.py',
+                    'sync_second_preview.py', 'sync_iub_notices.py']
+        self.assertEqual([script for script, _, _ in sync_all.STEPS], expected)
+        for script, extra, _ in sync_all.STEPS[3:]:
+            self.assertEqual(extra, ('--allow-standby',), script)
 
     def test_pages_sync_precedes_build_and_artifact_without_continue_on_error(self):
         workflow = (REPO / '.github/workflows/pages.yml').read_text(encoding='utf-8')

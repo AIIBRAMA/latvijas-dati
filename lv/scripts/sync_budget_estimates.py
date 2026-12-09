@@ -12,6 +12,8 @@ import time
 import urllib.request
 from decimal import Decimal
 
+from net import with_retry
+
 
 DATASET = '0590c166-ab28-46b5-82e8-8f905295db4e'
 RESOURCE_ID = '45368057-dfd7-4c56-9cac-5ca0e22ca086'
@@ -49,6 +51,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ValueError('Redirect from the official budget-estimate source is not allowed')
 
 
+@with_retry
 def download(url=SOURCE_URL):
     """Download the unfiltered public API with an explicit time and size limit."""
     request = urllib.request.Request(trusted_url(url), headers={

@@ -9,6 +9,8 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import PurePosixPath
 
+from net import with_retry
+
 from sync_budget_estimates import (
     DATASET, RESOURCE_ID, SOURCE_URL, MAX_ROWS, MAX_SAFE_INTEGER, MAX_TEXT_LENGTH,
     NUMERIC_LABELS, SOURCE_FIELDS, NoRedirect,
@@ -182,6 +184,7 @@ def load_seed(directory):
     return validate_snapshot(manifest, read_part)
 
 
+@with_retry
 def fetch_pages(path, limit):
     url = PAGES_URL + path
     request = urllib.request.Request(url, headers={'Accept': 'application/json',

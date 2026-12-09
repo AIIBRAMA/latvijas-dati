@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
+from net import with_retry
+
 from budget_estimate_fallback import MAX_CATALOG, fetch_pages, parse_json, timestamp
 from publish_budget_estimates import atomic_bytes, cleanup_created, exactly_one, json_bytes
 from sync_budget_estimates import NoRedirect
@@ -157,6 +159,7 @@ def report_scope(rid):
     return scope
 
 
+@with_retry
 def download(url):
     request = urllib.request.Request(url, headers={'User-Agent': 'LatvijasDatiExplorer/1.1'})
     with urllib.request.build_opener(NoRedirect()).open(request, timeout=20) as response:
