@@ -35,7 +35,15 @@ JSON importētājs nomaina kataloga atsauces tikai pēc visu gadu veiksmīgas ko
 
 Ja tieši tāmju avots īslaicīgi neatbild, būvējums var izmantot jau publicēto jaunāko pārbaudīto kopiju no šīs vietnes vai sākotnējo 2026. gada 24. novembra kopiju no `lv/fixtures/budget-estimates`. Pilnos gadu failus pārbauda pirms publicēšanas. Vietnē ir atzīme “rezerves kopija”, tās pārbaudes datums un brīdinājums, ka dati var nebūt aktuāli. Katrā nākamajā sinhronizācijā vispirms mēģina saņemt pilnus svaigus datus no oficiālā avota. Nepareiza shēma, neatļauts URL, TLS vai integritātes kļūda rezerves kopijas režīmu neieslēdz.
 
-GitHub Pages jau izpilda abus testu komplektus un `npm run sync` pirms būvēšanas un augšupielādes. Ja kāds avots vai konvertētājs neizdodas, jaunā vietne netiek publicēta; iepriekš publicētā vietne paliek pieejama. Lokāli `npm run sync` sastāv no secīgiem soļiem: pēc vēlākas kļūdas agrākais kataloga/XLSX solis var jau būt atjaunots. Pirms lokālas publicēšanas jāsagaida veiksmīgs **visas** sinhronizācijas rezultāts, ne jāturpina pēc kļūdas.
+GitHub Pages izpilda abus testu komplektus un `npm run sync` (`lv/scripts/sync_all.py`) pirms būvēšanas un augšupielādes. Katrs datu solis darbojas atsevišķi: ja viens avots neatbild vai neiztur pārbaudi, tas paliek pēdējā pārbaudītajā stāvoklī (vai tiek izlaists), bet pārējie soļi turpinās un vietne tiek publicēta. Katra soļa rezultāts redzams GitHub Actions darba kopsavilkumā (“Datu atjaunošana”). Publicēšana tiek apturēta tikai tad, ja nav lietojams pats `catalog.json`. Lokālai pārbaudei, kurā jebkura kļūda jāuzskata par neveiksmi, lietojiet `npm run sync:strict`.
+
+### Valsts kases datu inkrementāla atjaunošana
+
+- **Slēgtie gadi** (vecāki par iepriekšējo kalendāra gadu) ir piesaistīti pārbaudītajam failam (SHA-256). Jau publicētā kopija tiek izmantota atkārtoti, tāpēc vēsturiskie dati netiek katru reizi lejupielādēti un pārveidoti no jauna.
+- **Atvērtie gadi** (tekošais un iepriekšējais gads, RAIM saistību fails un jauni gada faili, kas parādās katalogā) tiek lejupielādēti katrā palaišanā. Ja fails nav mainījies, tiek izmantota publicētā kopija. Ja mainījies, to pieņem pēc struktūras pārbaudes: virsraksti, gads, mēneši 1–12, valūta “Euro”, klasifikācija un izmēra limiti. Mēneši tiek noteikti no datiem, tāpēc jauns mēnesis vietnē parādās automātiski.
+- **Vēsture netiek zaudēta:** ja jaunajā failā trūkst kāds jau publicēts mēnesis (vai RAIM gads), atjauninājums tiek noraidīts un paliek iepriekšējā kopija.
+- **Jauni gadi:** `vb_pb_sb_ienemumi_GGGG.xlsx`, `vb_izpilde_pa_iestadem_..._GGGG.xlsx` un `atlidziba_pa_iestadem_GGGG.xlsx` jaunā gada resursi tiek atrasti katalogā automātiski.
+- **Atkārtoti mēģinājumi:** īslaicīgas tīkla kļūdas (taimauts, pārtraukts savienojums, HTTP 408/429/5xx) tiek mēģinātas vēlreiz pēc 3, 6 un 12 sekundēm (`lv/scripts/net.py`, iestatāms ar `SYNC_RETRY_ATTEMPTS` un `SYNC_RETRY_DELAY`). Nepareiza kontrolsumma vai shēma netiek mēģināta atkārtoti.
 
 Pārējie XLSX/JSON un citi ārējie resursi bez DataStore izmanto avota saiti. Šis nav universāls visu Excel izkārtojumu vai JSON API lasītājs.
 
@@ -62,7 +70,7 @@ Pārējie XLSX/JSON un citi ārējie resursi bez DataStore izmanto avota saiti. 
 
 Kods darbojas gan projekta apakšmapē, gan domēna saknē. Nav nepieciešama API atslēga, datubāze, Mapbox konts vai maksas ikonu licence. GitHub konta/plāna piemērotību Pages pārbaudiet GitHub iestatījumos.
 
-**Automātiskā atjaunošana:** katru dienu ap 04:23 UTC (07:23 Latvijas vasaras laikā / 06:23 ziemas laikā). GitHub var aizkavēt plānotu palaišanu un neaktīvos repozitārijos to apturēt; vietnē redzams faktiskais datu iegūšanas datums. Plānotās darbplūsmas darbojas noklusējuma zarā. Ja sinhronizācija neizdodas, jaunā versija netiek publicēta un iepriekšējā vietne paliek pieejama. Manuālu atjaunošanu veic ar `Run workflow`.
+**Automātiskā atjaunošana:** katru dienu ap 04:23 UTC (07:23 Latvijas vasaras laikā / 06:23 ziemas laikā). GitHub var aizkavēt plānotu palaišanu un neaktīvos repozitārijos to apturēt; vietnē redzams faktiskais datu iegūšanas datums. Plānotās darbplūsmas darbojas noklusējuma zarā. Ja kāds avots neatbild vai neiztur pārbaudi, tas paliek iepriekšējā pārbaudītajā stāvoklī, bet pārējie dati tiek atjaunoti. Manuālu atjaunošanu veic ar `Run workflow`.
 
 Ja izvēršat projektu citā repozitārija zarā nekā `main` vai `master`, pielāgojiet `.github/workflows/pages.yml` lauku `branches`.
 
