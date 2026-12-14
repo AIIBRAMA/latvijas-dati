@@ -88,3 +88,4 @@ Claude.md
 # Sync run report (written by lv/scripts/sync_all.py)
 lv/.sync-report.json
 lv/.sync-report.jsonl
+__pycache__/
