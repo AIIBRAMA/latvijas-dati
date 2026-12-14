@@ -84,3 +84,8 @@ Claude.md
 # The Latvia catalog is a distributable public metadata snapshot.
 !lv/public/
 !lv/public/**
+
+# Sync run report (written by lv/scripts/sync_all.py)
+lv/.sync-report.json
+lv/.sync-report.jsonl
+__pycache__/

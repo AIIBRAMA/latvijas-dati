@@ -78,11 +78,17 @@ def shared_strings(book, max_text=MAX_CELL):
     return out
 
 
-def parse_xlsx(content, spec):
-    """Parse only one allowlisted sheet, matching the declared columns and rows."""
+def parse_xlsx(content, spec, *, exact_rows=True):
+    """Parse only one allowlisted sheet, matching the declared columns and rows.
+
+    exact_rows=False accepts any number of data rows (a newer version of the same table), but
+    only for tables without notes below the data, whose position depends on the row count.
+    """
     width = len(spec.headers)
+    if not exact_rows and (spec.xlsx_footer_cells or spec.xlsx_footer_merges):
+        raise ValueError('Public worksheet with notes below the data needs a manual review of a new version')
     first = spec.first_column
-    body_end = spec.header_row + spec.row_count
+    body_end = spec.header_row + (spec.row_count if exact_rows else MAX_ROWS)
     footer_cells = set(spec.xlsx_footer_cells)
     footer_merges = set(spec.xlsx_footer_merges)
     if not 2 <= width <= MAX_WIDTH or not 1 <= spec.header_row <= 12 or not 0 <= first <= 3 or first + width > MAX_WIDTH:
@@ -106,7 +112,7 @@ def parse_xlsx(content, spec):
     with zipfile.ZipFile(io.BytesIO(content)) as book:
         name, part = sheets_from(book)
         if name != spec.sheet_name:
-            raise ValueError('Public worksheet title changed')
+            raise ValueError(f'Public worksheet title changed: expected {spec.sheet_name!r}, found {name!r}')
         lookup = shared_strings(book, MAX_FOOTER if footer_cells else MAX_CELL)
         dictionaries, rows, preamble = [{} for _ in range(width)], [], []
         notes, seen_merges = {}, set()
@@ -146,7 +152,8 @@ def parse_xlsx(content, spec):
                         if footer_cells and nr > body_end:
                             raise ValueError('Unreviewed data in the worksheet notes area')
                         if nr > spec.header_row and typ != ('decimal' if i in decimals else 'text'):
-                            raise ValueError('Public table column type changed')
+                            raise ValueError(f'Public table column type changed: column {spec.headers[i]!r} '
+                                             f'row {nr} has {typ} value {value!r}')
                         values[i] = value
                 el.clear()
                 if not values:
@@ -157,14 +164,15 @@ def parse_xlsx(content, spec):
                 vals = [values.get(i) for i in range(width)]
                 if not found_header:
                     if nr != spec.header_row or tuple(vals) != spec.headers:
-                        raise ValueError('Public worksheet headers differ from review')
+                        raise ValueError(f'Public worksheet headers differ from review: expected {list(spec.headers)}, '
+                                         f'found {[v for v in vals]} in row {nr}')
                     found_header = True
                     continue
-                if len(rows) >= spec.row_count:
+                if len(rows) >= (spec.row_count if exact_rows else MAX_ROWS):
                     raise ValueError('Public worksheet exceeds reviewed rows')
                 rows.append([None if v is None else dictionaries[i].setdefault(v, len(dictionaries[i]))
                              for i, v in enumerate(vals)])
-    if not found_header or len(rows) != spec.row_count or not rows or tuple(preamble) != (spec.preamble or ()):
+    if not found_header or (exact_rows and len(rows) != spec.row_count) or not rows or tuple(preamble) != (spec.preamble or ()):
         raise ValueError('Public worksheet did not match reviewed rows and title')
     if set(notes) != footer_cells or seen_merges != footer_merges:
         raise ValueError('Public worksheet source notes differ from review')

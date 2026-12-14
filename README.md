@@ -45,6 +45,15 @@ GitHub Pages izpilda abus testu komplektus un `npm run sync` (`lv/scripts/sync_a
 - **Jauni gadi:** `vb_pb_sb_ienemumi_GGGG.xlsx`, `vb_izpilde_pa_iestadem_..._GGGG.xlsx` un `atlidziba_pa_iestadem_GGGG.xlsx` jaunā gada resursi tiek atrasti katalogā automātiski.
 - **Atkārtoti mēģinājumi:** īslaicīgas tīkla kļūdas (taimauts, pārtraukts savienojums, HTTP 408/429/5xx) tiek mēģinātas vēlreiz pēc 3, 6 un 12 sekundēm (`lv/scripts/net.py`, iestatāms ar `SYNC_RETRY_ATTEMPTS` un `SYNC_RETRY_DELAY`). Nepareiza kontrolsumma vai shēma netiek mēģināta atkārtoti.
 
+### Publisko tabulu (CSV/XLSX) avoti, kas maina adresi vai saturu
+
+Attiecas uz `sync_csv_preview.py`, `sync_other_csv.py`, `sync_first_preview.py` un `sync_second_preview.py`.
+
+- **Adrese tiek atrasta katalogā:** fails netiek meklēts pēc kodā ierakstītas saites. Resursu atrod svaigajā data.gov.lv katalogā (CKAN API) pēc tā pastāvīgā identifikatora, lai kur fails būtu pārvietots. Ja publicētājs resursu aizstājis ar jaunu, izmanto vienīgo tās pašas datu kopas failu ar tādu pašu nosaukuma paraugu (cipari, piem., datumi, netiek ņemti vērā) un formātu. Lejupielādē tikai `https://data.gov.lv/dati/…/download/…` failus.
+- **Jauna versija ar tām pašām kolonnām tiek pieņemta automātiski:** tā pati lapa, tie paši kolonnu nosaukumi tajā pašā secībā, tie paši vērtību tipi, un rindu skaits nav sarucis vairāk par pusi vai pieaudzis vairāk nekā trīs reizes. Citādi vietnē paliek pēdējā pārbaudītā kopija.
+- **Paziņojumi:** katrs avots ieraksta notikušo palaidiena atskaitē (`lv/scripts/source_report.py`). Tā redzama darba kopsavilkumā (“Datu avotu izmaiņas”). Ja vajadzīgs cilvēks (mainītas kolonnas, formāts, publicētājs vai resurss pazudis), `lv/scripts/report_issues.py` atver GitHub issue ar iezīmi `datu-avots`. Katram avotam ir viens issue, un, tiklīdz avots atkal darbojas, tas tiek aizvērts automātiski. Īslaicīgs avota pārtraukums issue neatver.
+- **Pārbaude pirms apvienošanas:** katrā pull request darbs “Datu avotu pārbaude (bez publicēšanas)” palaiž sinhronizāciju ar īstajiem datiem un parāda, kas tiktu mainīts. Tas neko nepublicē un issue neatver.
+
 Pārējie XLSX/JSON un citi ārējie resursi bez DataStore izmanto avota saiti. Šis nav universāls visu Excel izkārtojumu vai JSON API lasītājs.
 
 ## Kas ir gatavs
