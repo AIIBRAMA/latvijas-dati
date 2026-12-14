@@ -47,6 +47,25 @@ class FirstPreviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'column type changed'):
             parse_xlsx(content, replace(spec, decimal_columns=()))
 
+    def test_xlsx_new_version_with_more_rows_needs_same_columns_and_types(self):
+        head = '<row r="1"><c r="A1" t="inlineStr"><is><t>Teritorija</t></is></c>' \
+               '<c r="B1" t="inlineStr"><is><t>Suņi</t></is></c></row>'
+        body = ''.join(f'<row r="{n}"><c r="A{n}" t="inlineStr"><is><t>N{n}</t></is></c><c r="B{n}"><v>{n}</v></c></row>'
+                       for n in range(2, 5))
+        spec = ReviewedSource('ds', 'rid', 'a.xlsx', '0' * 64, ('Teritorija', 'Suņi'), 0, 2,
+                              source_format='XLSX', sheet_name='Sheet1', decimal_columns=(1,))
+        content = workbook(head + body)
+        with self.assertRaisesRegex(ValueError, 'exceeds reviewed rows'):
+            parse_xlsx(content, spec)
+        self.assertEqual(parse_xlsx(content, spec, exact_rows=False)['total'], 3)
+        with self.assertRaisesRegex(ValueError, "found \\['Teritorija', 'Kaķi'\\]"):
+            parse_xlsx(workbook(head.replace('Suņi', 'Kaķi') + body), spec, exact_rows=False)
+        with self.assertRaisesRegex(ValueError, "column 'Suņi'"):
+            parse_xlsx(workbook(head + body.replace('<c r="B3"><v>3</v></c>',
+                                                    '<c r="B3" t="inlineStr"><is><t>x</t></is></c>')), spec, exact_rows=False)
+        with self.assertRaisesRegex(ValueError, 'manual review'):
+            parse_xlsx(content, replace(spec, xlsx_footer_cells=('A10',)), exact_rows=False)
+
     def test_csv_reviewed_footer_visible_but_not_counted(self):
         content = 'Gads;Mēnesis;\n2023;01;\n;;\nAvota piezīme;;\n'.encode()
         spec = ReviewedSource('ds', 'rid', 'aggregate.csv', sha256(content), ('Gads','Mēnesis'), 1, 1,

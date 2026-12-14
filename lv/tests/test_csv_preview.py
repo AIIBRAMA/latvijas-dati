@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from contextlib import redirect_stdout
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
@@ -205,9 +206,10 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(self.catalog_path.read_bytes(), clean)
 
     def test_changed_catalogue_address_skips_only_that_source(self):
-        """Regression: a renamed upstream file (new URL) used to stop the whole sync."""
+        """Regression: a renamed upstream file used to stop the whole sync. An address that is not a
+        data.gov.lv file of this resource is never followed; only that source is skipped."""
         manifest, _, files = self.make_published()
-        self.datasets[0]['resources'][0]['url'] = 'https://data.gov.lv/dati/dataset/x/resource/y/download/new.csv'
+        self.datasets[0]['resources'][0]['url'] = 'https://other.example/dati/dataset/x/resource/y/download/new.csv'
         self.save_catalog()
         with patch.object(m, 'download', return_value=self.data), \
              patch.object(m, 'fetch_pages', side_effect=lambda path, limit: m.json_bytes(manifest) if path == 'data/catalog.json' else files[path]):
@@ -236,6 +238,137 @@ class PublicationTest(unittest.TestCase):
             preview = resource['local_preview']
             self.assertEqual(preview['snapshotFallbackReason'], 'source-changed')
             self.assertEqual((self.root / 'public' / preview['path']).read_bytes(), files[preview['path']])
+
+
+class AutomaticSourceTest(PublicationTest):
+    """Scheduled run: moved files are found in the catalogue, same-shaped new versions are accepted,
+    and everything that needs a person is written to the run report."""
+
+    def setUp(self):
+        super().setUp()
+        self.report = self.root / 'report.jsonl'
+        patcher = patch.dict('os.environ', {'SYNC_REPORT': str(self.report)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def entries(self):
+        return m.source_report.read(self.report)
+
+    def kinds(self, resource=RESOURCE):
+        return [e['kind'] for e in self.entries() if e['key'] == resource]
+
+    def run_auto(self, download, manifest=None, files=None):
+        manifest = manifest or json.loads(self.catalog_path.read_bytes())
+        files = files or {}
+        calls = []
+
+        def fake_download(source):
+            calls.append(source.url)
+            return download(source) if callable(download) else download
+        with patch.object(m, 'download', side_effect=fake_download), \
+             patch.object(m, 'fetch_pages', side_effect=lambda path, limit: m.json_bytes(manifest) if path == 'data/catalog.json' else files[path]), \
+             redirect_stdout(io.StringIO()):
+            result = m.sync(self.root, sources=self.sources, allow_standby=True)
+        return result, calls
+
+    def preview(self, index=0):
+        return json.loads(self.catalog_path.read_bytes())['datasets'][0]['resources'][index]['local_preview']
+
+    def test_moved_file_is_found_through_the_catalogue(self):
+        new_url = f'https://data.gov.lv/dati/lv/dataset/{DATASET}/resource/{RESOURCE}/download/fixture-2026.csv'
+        self.datasets[0]['resources'][0]['url'] = new_url
+        self.save_catalog()
+        result, calls = self.run_auto(self.data)
+        self.assertEqual(len(result), 2)
+        self.assertIn(new_url, calls)
+        self.assertEqual(self.preview()['sourceUrl'], new_url)
+        self.assertNotIn('snapshotFallback', self.preview())
+        self.assertEqual(self.kinds(), ['moved', 'ok'])
+
+    def test_replaced_resource_is_found_by_name_pattern(self):
+        new_id = 'c0000000-0000-0000-0000-000000000009'
+        old = self.datasets[0]['resources'][0]
+        old.update(id=new_id, url=f'https://data.gov.lv/dati/dataset/{DATASET}/resource/{new_id}/download/Fixture.CSV')
+        self.save_catalog()
+        result, _ = self.run_auto(self.data)
+        self.assertIn((new_id, 1), result)
+        self.assertTrue(self.preview()['path'].startswith(f'data/csv/{new_id}-v1-'))
+        payload = json.loads((self.root / 'public' / self.preview()['path']).read_bytes())
+        self.assertEqual(payload['resourceId'], new_id)
+        self.assertEqual(self.kinds(), ['moved', 'ok'])
+
+    def test_removed_resource_without_a_clear_replacement_is_reported(self):
+        self.datasets[0]['resources'][0]['id'] = 'c0000000-0000-0000-0000-000000000009'
+        self.datasets[0]['resources'][0]['url'] = 'https://data.gov.lv/dati/dataset/x/resource/y/download/other-name.csv'
+        self.save_catalog()
+        result, _ = self.run_auto(self.data)
+        self.assertEqual(result, [(self.sources[1].resource_id, 1)])
+        self.assertEqual(self.kinds(), ['not-found'])
+
+    def test_new_version_with_same_columns_is_published_automatically(self):
+        newer = encode([['Gads', 'Kods', 'Vērtība', ''], ['2024', '001', 'a', ''], ['2025', '002', 'b', '']])
+        result, _ = self.run_auto(newer)
+        self.assertEqual(result, [(RESOURCE, 2), (self.sources[1].resource_id, 2)])
+        preview = self.preview()
+        self.assertEqual(preview['sourceSha256'], m.sha256(newer))
+        self.assertEqual(preview['path'], f'data/csv/{RESOURCE}-v1-{m.sha256(newer)}.json')
+        self.assertNotIn('snapshotFallback', preview)
+        payload = json.loads((self.root / 'public' / preview['path']).read_bytes())
+        self.assertEqual(decoded(payload['sheets'][0]), [['2024', '001', 'a'], ['2025', '002', 'b']])
+        self.assertEqual(self.kinds(), ['auto-updated', 'ok'])
+
+    def test_changed_columns_keep_last_copy_and_are_reported(self):
+        manifest, _, files = self.make_published()
+        renamed = encode([['Gads', 'Kods', 'Summa', ''], ['2024', '001', 'a', '']])
+        result, _ = self.run_auto(renamed, manifest, files)
+        self.assertEqual(len(result), 2)
+        self.assertEqual(self.preview()['snapshotFallbackReason'], 'source-changed')
+        problem = [e for e in self.entries() if e['key'] == RESOURCE][0]
+        self.assertEqual(problem['kind'], 'schema-changed')
+        self.assertIn('Summa', problem['detail'])
+
+    def test_wild_row_count_change_needs_a_person(self):
+        many = encode([['Gads', 'Kods', 'Vērtība', '']] + [['2024', str(i), 'a', ''] for i in range(60)])
+        result, _ = self.run_auto(many)
+        self.assertEqual(result, [])
+        self.assertEqual(self.kinds(), ['schema-changed'])
+        self.assertIn('Row count', self.entries()[0]['detail'])
+
+    def test_automatically_accepted_copy_is_reused_during_an_outage(self):
+        newer = encode([['Gads', 'Kods', 'Vērtība', ''], ['2024', '001', 'a', ''], ['2025', '002', 'b', '']])
+        self.run_auto(newer)
+        manifest = json.loads(self.catalog_path.read_bytes())
+        files = {r['local_preview']['path']: (self.root / 'public' / r['local_preview']['path']).read_bytes()
+                 for r in manifest['datasets'][0]['resources'][:2]}
+        self.save_catalog()
+
+        def down(source):
+            raise TimeoutError('read timeout')
+        result, _ = self.run_auto(down, manifest, files)
+        self.assertEqual(len(result), 2)
+        self.assertEqual(self.preview()['sourceSha256'], m.sha256(newer))
+        self.assertEqual(self.preview()['snapshotFallbackReason'], 'source-unavailable')
+        # A forged copy with other columns is refused even though its checksum is consistent.
+        self.save_catalog()
+        path = manifest['datasets'][0]['resources'][0]['local_preview']['path']
+        body = json.loads(files[path])
+        body['sheets'][0]['fields'][2]['id'] = 'Cits'
+        files[path] = m.json_bytes(body)
+        manifest['datasets'][0]['resources'][0]['local_preview']['sha256'] = m.sha256(files[path])
+        result, _ = self.run_auto(down, manifest, files)
+        self.assertEqual(result, [(self.sources[1].resource_id, 2)])
+
+    def test_publisher_or_format_change_is_reported(self):
+        self.datasets[0]['resources'][1]['format'] = 'XLSX'
+        self.save_catalog()
+        self.run_auto(self.data)
+        self.assertEqual(self.kinds(self.sources[1].resource_id), ['format-changed'])
+        self.datasets[0]['resources'][1]['format'] = 'csv'
+        self.datasets[0]['license_id'] = 'other'
+        self.save_catalog()
+        self.report.unlink()
+        self.assertEqual(self.run_auto(self.data)[0], [])
+        self.assertEqual({e['kind'] for e in self.entries()}, {'publisher-changed'})
 
 
 if __name__ == '__main__':

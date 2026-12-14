@@ -15,3 +15,17 @@ jobs:
       - run: npm test
       - run: python3 -m unittest discover -s lv/tests -p "test_*.py"
       - run: npm run build
+  # Dry run against the live data.gov.lv catalogue: shows in the job summary which sources moved,
+  # got a new version or changed their columns. Publishes nothing and opens no issues.
+  avoti:
+    name: Datu avotu pārbaude (bez publicēšanas)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 lv/scripts/sync_all.py
+      - run: python3 lv/scripts/report_issues.py --dry-run lv/.sync-report.json
