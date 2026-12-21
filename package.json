@@ -15,6 +15,7 @@
     "sync": "python3 lv/scripts/sync_all.py",
     "sync:strict": "python3 lv/scripts/sync_all.py --strict",
     "test": "node --test lv/tests/*.test.js",
+    "verify": "python3 lv/scripts/verify_site_data.py",
     "sync:xlsx": "python3 lv/scripts/sync_xlsx.py",
     "sync:budget": "python3 lv/scripts/publish_budget_estimates.py",
     "sync:annual": "python3 lv/scripts/sync_annual_xlsx.py",

@@ -1,3 +1,24 @@
+# Automātiska vietnes datu pārbaude pret avotu
+
+Darbplūsma **“Pārbaudīt vietnes datus pret avotu”** (`.github/workflows/parbaude.yml`) palaižas pēc katras veiksmīgas vietnes publicēšanas, kā arī ar roku (Actions → Run workflow, var norādīt vienu resursa ID). Lokāli: `npm run verify` vai `python3 lv/scripts/verify_site_data.py --site lv/public`.
+
+Katram resursam, kuram vietnē ir sava datu kopija, skripts `lv/scripts/verify_site_data.py`:
+
+1. no jauna lejupielādē oriģinālo failu un salīdzina tā SHA-256 ar vietnē pierakstīto;
+2. nolasa avotu ar neatkarīgu rīku (openpyxl, csv, json — nevis sinhronizācijas skriptiem) un saskaita rindas un summas pa gadiem un mēnešiem;
+3. to pašu izdara ar publicētās vietnes JSON failiem un salīdzina (pielaide 0,01).
+
+| Rezultāts | Nozīme | Darbplūsma |
+|---|---|---|
+| ✅ sakrīt | avota fails tas pats, skaitļi sakrīt | zaļa |
+| 🔄 avots atjaunots | data.gov.lv ir jaunāka faila versija nekā vietnē; nākamā sinhronizācija to paņems | zaļa, ar brīdinājumu |
+| ⚠️ nepārbaudīts | avots nav pieejams vai tajā nav vietnes kolonnu | zaļa, ar brīdinājumu |
+| ❌ nesakrīt | avota fails tas pats, bet skaitļi atšķiras — kļūda pārveidošanā | sarkana |
+
+Rezultātu tabula redzama darbplūsmas kopsavilkumā (Summary). Skripta testi ar izdomātiem datiem: `lv/tests/test_verify_site_data.py`.
+
+---
+
 # Papildinājuma pārbaudes — 2026-11-24
 
 ## Reālo publisko avotu pārveidošana

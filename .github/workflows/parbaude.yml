@@ -1,0 +1,35 @@
+name: Pārbaudīt vietnes datus pret avotu
+# Pēc katras veiksmīgas vietnes publicēšanas no jauna lejupielādē avota failus
+# (data.gov.lv, Valsts kase), pats saskaita rindas un summas pa gadiem un mēnešiem
+# un salīdzina ar publicētās vietnes JSON datiem. Rezultāts ir tabula darba kopsavilkumā.
+on:
+  workflow_run:
+    workflows: ['Publicēt Latvijas datus']
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      only:
+        description: 'Pārbaudīt tikai vienu resursa ID (tukšs = visus)'
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: latvijas-dati-parbaude
+  cancel-in-progress: true
+jobs:
+  verify:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install openpyxl==3.1.5
+      - name: Salīdzināt vietnes datus ar avota failiem
+        env:
+          ONLY: ${{ inputs.only }}
+          SYNC_RETRY_ATTEMPTS: '4'
+          SYNC_RETRY_DELAY: '5'
+        run: python3 lv/scripts/verify_site_data.py ${ONLY:+--only "$ONLY"}
