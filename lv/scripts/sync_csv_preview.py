@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from net import with_retry
+
 from parse_public_table_xlsx import parse_xlsx
 from budget_estimate_fallback import MAX_CATALOG, fetch_pages, parse_json, require_digest, timestamp, transient
 from publish_budget_estimates import atomic_bytes, exactly_one, json_bytes
@@ -97,6 +99,7 @@ class SourceChanged(ValueError):
     """The known public source no longer matches the reviewed bytes."""
 
 
+@with_retry
 def download(source):
     req = urllib.request.Request(source.url, headers={'User-Agent': 'LatvijasDatiExplorer/1.1'})
     with urllib.request.build_opener(NoRedirect()).open(req, timeout=15) as response:
@@ -253,8 +256,9 @@ def prepare(selected, source_dir, sources, *, whole_group=False):
     return prepared
 
 
-def obtain_cached(selected, sources):
-    previous = parse_json(fetch_pages('data/catalog.json', MAX_CATALOG))
+def obtain_cached(selected, sources, previous=None):
+    if previous is None:
+        previous = parse_json(fetch_pages('data/catalog.json', MAX_CATALOG))
     prior_resources = reviewed_resources(previous, sources)
     prior = {rid: r['local_preview'] for rid, r in prior_resources.items() if r.get('local_preview')}
     if not prior:
@@ -287,48 +291,91 @@ def obtain_cached(selected, sources):
     return prepared
 
 
+def _published_catalog_loader():
+    """Fetch the currently published catalogue at most once per run."""
+    cache = {}
+
+    def load():
+        if 'value' not in cache:
+            cache['value'] = parse_json(fetch_pages('data/catalog.json', MAX_CATALOG))
+        return cache['value']
+    return load
+
+
+def _cached_one(selected, source, published):
+    """Previously published, verified copy of one source, or None when there is none."""
+    found = obtain_cached(selected, (source,), published())
+    return found[0] if found else None
+
+
+def prepare_each(catalog, sources):
+    """Scheduled-run mode: every source succeeds or fails on its own.
+
+    1. fresh, reviewed bytes from the official source;
+    2. otherwise the copy this site already published (verified by checksum);
+    3. otherwise the source is skipped with a warning — the other sources still publish.
+    """
+    published = _published_catalog_loader()
+    prepared = []
+    for source in sources:
+        try:
+            selected = reviewed_resources(catalog, (source,))
+        except ValueError as exc:
+            print(f'::warning::Skipping reviewed source (catalogue entry changed): {exc}', flush=True)
+            continue
+        try:
+            prepared.extend((*item, None) for item in prepare(selected, None, (source,), whole_group=True))
+            continue
+        except (OSError, ValueError) as exc:
+            reason = 'source-unavailable' if isinstance(exc, OSError) or transient(exc) else 'source-changed'
+            print(f'::warning::Reviewed CSV sources not updated ({reason}): {exc}', flush=True)
+        try:
+            cached = _cached_one(selected, source, published)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f'::warning::No verified published copy for {source.resource_id}: {exc}', flush=True)
+            continue
+        if cached is None:
+            print(f'::warning::No previously published preview for {source.resource_id}; skipped.', flush=True)
+            continue
+        prepared.append((*cached, reason))
+    return prepared
+
+
 def sync(root, source_dir=None, *, sources=SOURCES, allow_standby=False):
     public = root / 'public'
     catalog_path = public / 'data/catalog.json'
     catalog = json.loads(catalog_path.read_bytes())
-    selected = reviewed_resources(catalog, sources)
-    fallback = False
-    try:
-        prepared = prepare(selected, source_dir, sources, whole_group=allow_standby)
-    except (OSError, SourceChanged) as exc:
-        if not allow_standby or source_dir is not None or not (isinstance(exc, SourceChanged) or transient(exc)):
-            raise
-        fallback_reason = 'source-changed' if isinstance(exc, SourceChanged) else 'source-unavailable'
-        print(f'::warning::Reviewed CSV sources not updated ({fallback_reason}): {exc}', flush=True)
-        prepared = obtain_cached(selected, sources)
-        fallback = True
-        if not prepared:
-            print('::warning::No previously published CSV previews; continuing without this first release.', flush=True)
+    if allow_standby and source_dir is None:
+        prepared = prepare_each(catalog, sources)
+    else:
+        # Strict/offline mode: the whole cohort must pass, nothing is written otherwise.
+        selected = reviewed_resources(catalog, sources)
+        prepared = [(*item, None) for item in prepare(selected, source_dir, sources, whole_group=allow_standby)]
     # Existing content-addressed targets with matching data keep their time stamp.
     # Refuse to overwrite an unexpected file identity or a manually corrupted copy.
     writes = []
-    for resource, path, payload, fields, total in prepared:
+    for resource, path, payload, fields, total, fallback_reason in prepared:
         target = public / path
         if target.exists():
             previous = json.loads(target.read_bytes())
             previous_time = previous.get('convertedAt')
             if not isinstance(previous_time, str) or not previous_time:
                 raise ValueError(f'Existing CSV snapshot missing provenance: {resource["id"]}')
-            if not fallback:
+            if not fallback_reason:
                 payload['convertedAt'] = fields['convertedAt'] = previous_time
             if previous != payload:
                 raise ValueError(f'Existing CSV snapshot differs from reviewed contents: {resource["id"]}')
         else:
             writes.append((target, json_bytes(payload)))
         resource['local_preview'] = {'path': path, **fields, 'total': total, 'sha256': sha256(json_bytes(payload))}
-        if fallback:
+        if fallback_reason:
             resource['local_preview']['snapshotFallback'] = True
             resource['local_preview']['snapshotFallbackReason'] = fallback_reason
     for target, content in writes:
         atomic_bytes(target, content)
     if prepared:
         atomic_bytes(catalog_path, json_bytes(catalog))
-    return [(resource['id'], total) for resource, _, _, _, total in prepared]
+    return [(item[0]['id'], item[4]) for item in prepared]
 
 
 def main():

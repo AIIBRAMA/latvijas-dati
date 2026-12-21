@@ -166,9 +166,11 @@ class PublicationTest(unittest.TestCase):
         clean = self.catalog_path.read_bytes()
         self.assertEqual(self.run_standby(json.loads(clean), {}), [])
         self.assertEqual(self.catalog_path.read_bytes(), clean)
+        # Even when neither the source nor the published site answers, the run continues
+        # without these previews instead of failing the whole publication.
         with patch.object(m, 'download', side_effect=TimeoutError), patch.object(m, 'fetch_pages', side_effect=OSError):
-            with self.assertRaises(OSError):
-                m.sync(self.root, sources=self.sources, allow_standby=True)
+            self.assertEqual(m.sync(self.root, sources=self.sources, allow_standby=True), [])
+        self.assertEqual(self.catalog_path.read_bytes(), clean)
 
     def test_standby_retains_both_exact_files_and_marks_catalogue(self):
         manifest, _, files = self.make_published()
@@ -183,19 +185,37 @@ class PublicationTest(unittest.TestCase):
         manifest, previews, files = self.make_published()
         clean = self.catalog_path.read_bytes()
         missing = manifest['datasets'][0]['resources'][1].pop('local_preview')
-        with self.assertRaisesRegex(ValueError, 'incomplete'):
-            self.run_standby(manifest, files)
+        # One source without a published copy no longer blocks the other one.
+        self.assertEqual(self.run_standby(manifest, files), [(self.sources[0].resource_id, 1)])
+        self.save_catalog()
+        clean = self.catalog_path.read_bytes()
         manifest['datasets'][0]['resources'][1]['local_preview'] = missing
         p = previews[0]
         body = json.loads(files[p['path']])
         body['sheets'][0]['fields'][1]['dictionary'][0] = '002'
         files[p['path']] = m.json_bytes(body)
-        with self.assertRaisesRegex(ValueError, 'checksum'):
-            self.run_standby(manifest, files)
+        # A forged copy is rejected (checksum), only the intact source is restored.
+        self.assertEqual(self.run_standby(manifest, files), [(self.sources[1].resource_id, 1)])
+        target = json.loads(self.catalog_path.read_bytes())['datasets'][0]['resources']
+        self.assertNotIn('local_preview', target[0])
+        self.save_catalog()
         p['sha256'] = m.sha256(files[p['path']])
-        with self.assertRaisesRegex(ValueError, 'independently reviewed'):
-            self.run_standby(manifest, files)
+        self.assertEqual(self.run_standby(manifest, files), [(self.sources[1].resource_id, 1)])
+        self.save_catalog()
         self.assertEqual(self.catalog_path.read_bytes(), clean)
+
+    def test_changed_catalogue_address_skips_only_that_source(self):
+        """Regression: a renamed upstream file (new URL) used to stop the whole sync."""
+        manifest, _, files = self.make_published()
+        self.datasets[0]['resources'][0]['url'] = 'https://data.gov.lv/dati/dataset/x/resource/y/download/new.csv'
+        self.save_catalog()
+        with patch.object(m, 'download', return_value=self.data), \
+             patch.object(m, 'fetch_pages', side_effect=lambda path, limit: m.json_bytes(manifest) if path == 'data/catalog.json' else files[path]):
+            result = m.sync(self.root, sources=self.sources, allow_standby=True)
+        self.assertEqual(result, [(self.sources[1].resource_id, 1)])
+        target = json.loads(self.catalog_path.read_bytes())['datasets'][0]['resources']
+        self.assertNotIn('local_preview', target[0])
+        self.assertNotIn('snapshotFallback', target[1]['local_preview'])
 
     def test_content_review_failure_blocks_strict_run(self):
         with patch.object(m, 'download', return_value=b'new, unreviewed source'), patch.object(m, 'fetch_pages') as fetch:

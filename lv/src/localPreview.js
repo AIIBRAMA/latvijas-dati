@@ -68,12 +68,12 @@ export function localTreasurySheets(resource) {
         const ordered = expected.map(({id, month}) => {
             const entry = byId.get(id);
             return entry && entry.month === month && treasurySheetPath(resource, entry) && Number.isSafeInteger(entry.total) &&
-                entry.total > 0 && entry.total <= 15000 ? entry : null;
+                entry.total > 0 && entry.total <= 20000 ? entry : null;
         });
         return ordered.every(Boolean) && ordered.reduce((n, s) => n + s.total, 0) === preview.total ? ordered : [];
     }
     if (!Array.isArray(sheets) || sheets.length !== 2 || sheets[0]?.id !== 'dati' || sheets[1]?.id !== 'ekk' ||
-        sheets.some((s) => !treasurySheetPath(resource, s) || !Number.isSafeInteger(s.total) || s.total < 1 || s.total > 7200) ||
+        sheets.some((s) => !treasurySheetPath(resource, s) || !Number.isSafeInteger(s.total) || s.total < 1 || s.total > 12000) ||
         sheets.reduce((n, s) => n + s.total, 0) !== preview.total) return [];
     return sheets;
 }

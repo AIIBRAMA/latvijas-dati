@@ -1,4 +1,17 @@
-"""Publish separately loaded, reviewed worksheets from official Treasury workbooks."""
+"""Publish worksheets from the official Treasury yearly revenue workbooks (vb_pb_sb_ienemumi_YYYY.xlsx).
+
+Incremental update rules (one source never blocks another):
+
+* Closed years (older than the previous calendar year) are pinned to reviewed bytes. Their
+  already-published copy is reused as-is, so historical data is not re-read on every run.
+  The official file is downloaded only if no published copy exists yet.
+* Open years (current and previous calendar year, and any new year that appears in the
+  catalogue) change every month. They are downloaded on every run and accepted after a
+  structural check: same headings, the right year, months 1-12, currency Euro and size
+  limits. A new file must keep every month that was already published - data is only added.
+* If a source is unreachable or fails a check, the previously published copy is kept;
+  if there is none, only that year is skipped with a warning.
+"""
 import argparse
 import io
 import json
@@ -9,7 +22,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-from budget_estimate_fallback import MAX_CATALOG, fetch_pages, parse_json, timestamp
+from budget_estimate_fallback import MAX_CATALOG, fetch_pages, parse_json, timestamp, transient
+from net import log
 from publish_budget_estimates import atomic_bytes, cleanup_created, exactly_one, json_bytes
 from sync_reviewed_xlsx import amount, download, sha
 from sync_xlsx import NS, REL, cell_value, col_index
@@ -21,7 +35,9 @@ KIND = 'treasury-sheets-v1'
 MAX_ARCHIVE = 2 * 1024 * 1024
 MAX_EXPANDED = 18 * 1024 * 1024
 MAX_PREVIEW = 4 * 1024 * 1024
-MAX_ROWS = 7200
+MAX_ROWS = 12_000
+OPEN_YEARS_BACK = 1  # the previous calendar year can still receive corrections
+FILE_RE = re.compile(r'vb_pb_sb_ienemumi_(20[0-9]{2})\.xlsx')
 DATA_HEADERS = (
     'Gads', 'Menesis_Atslega', 'Menesis_nosaukums', 'Budzeta_tips_Atslega', 'Budzeta_tips_nosaukums',
     'Programma_Atslega', 'Programma_nosaukums', 'Apaksprogramma_Atslega', 'Apaksprogramma_nosaukums',
@@ -59,13 +75,23 @@ NORMALIZED = {'d55ce40b-72d3-4d86-ab95-6cc978bf07f8': {'dati': '882979efbe111365
                                           'ekk': '9084dd74f2f1736d932c24dc32f7acd1a29701e965cea262d7712ff8b1a78343'}}
 
 
-def source_url(rid):
-    return f'https://data.gov.lv/dati/dataset/{DATASET}/resource/{rid}/download/vb_pb_sb_ienemumi_{SOURCES[rid][0]}.xlsx'
+def source_url(rid, year=None):
+    year = SOURCES[rid][0] if year is None else year
+    return f'https://data.gov.lv/dati/dataset/{DATASET}/resource/{rid}/download/vb_pb_sb_ienemumi_{year}.xlsx'
+
+
+def is_open(year, today=None):
+    today = today or datetime.now(timezone.utc).date()
+    return int(year) >= today.year - OPEN_YEARS_BACK
 
 
 def sheets_for(rid):
     _, _, data_count, ekk_count = SOURCES[rid]
     return {'dati': ('DATI', DATA_HEADERS, data_count), 'ekk': ('EKK', EKK_HEADERS, ekk_count)}
+
+
+def open_spec():
+    return {'dati': ('DATI', DATA_HEADERS, None), 'ekk': ('EKK', EKK_HEADERS, None)}
 
 
 def xml_rows(handle):
@@ -94,6 +120,7 @@ def xml_rows(handle):
 
 
 def read_table(handle, strings, name, headers, count, year):
+    """Read one worksheet. `count` pins the reviewed row count; None accepts any bounded count."""
     types = ['text'] * len(headers)
     data = name == 'DATI'
     if data:
@@ -119,7 +146,7 @@ def read_table(handle, strings, name, headers, count, year):
                 raise ValueError('Treasury headings changed')
             found_header = True
             continue
-        if len(rows) >= count:
+        if len(rows) >= (MAX_ROWS if count is None else count):
             raise ValueError('Treasury report exceeds reviewed row count')
         if data:
             if (vals[0] != year or vals[1] not in {str(i) for i in range(1, 13)}
@@ -134,15 +161,15 @@ def read_table(handle, strings, name, headers, count, year):
                 raise ValueError('Unexpected Treasury cell type or length')
             encoded.append(None if v is None else dictionaries[i].setdefault(v, len(dictionaries[i])))
         rows.append(encoded)
-    if not found_header or len(rows) != count:
+    if not found_header or not rows or (count is not None and len(rows) != count):
         raise ValueError('Incomplete Treasury worksheet')
-    return {'name': name, 'total': count, 'cachedFormulaCount': 0,
+    return {'name': name, 'total': len(rows), 'cachedFormulaCount': 0,
             'fields': [{'id': label, 'type': kind, 'dictionary': list(dictionary)}
                        for label, kind, dictionary in zip(headers, types, dictionaries)],
             'rows': rows}
 
 
-def parse_workbook(rid, content):
+def parse_workbook(content, year, spec):
     if len(content) > MAX_ARCHIVE:
         raise ValueError('Treasury workbook exceeds compressed limit')
     with zipfile.ZipFile(io.BytesIO(content)) as book:
@@ -170,7 +197,6 @@ def parse_workbook(rid, content):
                 raise ValueError('Invalid Treasury worksheet relationship')
             target = target.lstrip('/')
             names_and_targets[name] = target if target.startswith('xl/') else 'xl/' + target
-        spec = sheets_for(rid)
         if (set(names_and_targets) != {v[0] for v in spec.values()}
                 or len(set(names_and_targets.values())) != len(spec)):
             raise ValueError('Treasury worksheets differ from the reviewed workbook')
@@ -187,115 +213,230 @@ def parse_workbook(rid, content):
         result = {}
         for sid, (name, headers, count) in spec.items():
             with book.open(names_and_targets[name]) as handle:
-                result[sid] = read_table(handle, strings, name, headers, count, SOURCES[rid][0])
+                result[sid] = read_table(handle, strings, name, headers, count, year)
     return result
 
 
-def identity(rid):
-    return {'previewKind': KIND, 'sourceFormat': 'XLSX', 'sourceUrl': source_url(rid),
-            'sourceSha256': SOURCES[rid][1], 'reportScope': {'year': SOURCES[rid][0]}}
+def months_of(table):
+    """Month numbers ("1".."12") present in a DATI table."""
+    return sorted(set(table['fields'][1]['dictionary']), key=int)
+
+
+def identity(rid, year, digest):
+    return {'previewKind': KIND, 'sourceFormat': 'XLSX', 'sourceUrl': source_url(rid, year),
+            'sourceSha256': digest, 'reportScope': {'year': year}}
 
 
 def asset_path(rid, sid, digest):
     return f'{DIR}/{rid}-{sid}-v1-{digest}.json'
 
 
-def fresh(rid, source_dir):
-    if source_dir is None:
-        content = download(source_url(rid))
-    else:
-        with (source_dir / f'{rid}.xlsx').open('rb') as handle:
-            content = handle.read(MAX_ARCHIVE + 1)
-    if len(content) > MAX_ARCHIVE or sha(content) != SOURCES[rid][1]:
-        raise ValueError(f'Treasury original {rid} changed; independent review required')
-    meta = {**identity(rid), 'convertedAt': datetime.now(timezone.utc).isoformat()}
+def build(rid, year, digest, tables):
+    meta = {**identity(rid, year, digest), 'convertedAt': datetime.now(timezone.utc).isoformat()}
     assets, pointers = {}, []
-    for sid, table in parse_workbook(rid, content).items():
-        if sha(json_bytes(table)) != NORMALIZED[rid][sid]:
-            raise ValueError(f'Treasury worksheet {sid} no longer matches reviewed output')
+    for sid, table in tables.items():
         encoded = json_bytes({'schemaVersion': 1, 'resourceId': rid, 'reportSheet': sid,
                               **meta, 'sheets': [table]})
         if len(encoded) > MAX_PREVIEW:
             raise ValueError('Treasury worksheet exceeds browser payload limit')
-        digest = sha(encoded)
-        path = asset_path(rid, sid, digest)
+        path = asset_path(rid, sid, sha(encoded))
         pointers.append({'id': sid, 'name': table['name'], 'total': table['total'],
-                         'sha256': digest, 'path': path})
+                         'sha256': sha(encoded), 'path': path})
         assets[path] = encoded
-    return {**meta, 'total': sum(p['total'] for p in pointers), 'reportSheets': pointers}, assets
+    preview = {**meta, 'total': sum(p['total'] for p in pointers), 'reportSheets': pointers,
+               'reportMonths': months_of(tables['dati'])}
+    return preview, assets
 
 
-def selected(catalog):
+def read_source(rid, year, source_dir):
+    if source_dir is None:
+        content = download(source_url(rid, year))
+    else:
+        with (source_dir / f'{rid}.xlsx').open('rb') as handle:
+            content = handle.read(MAX_ARCHIVE + 1)
+    if len(content) > MAX_ARCHIVE:
+        raise ValueError('Treasury workbook exceeds compressed limit')
+    return content
+
+
+def fresh(rid, source_dir, year=None, *, previous_months=None, content=None):
+    """Download and convert one workbook. Pinned bytes are checked strictly; open years structurally."""
+    year = SOURCES[rid][0] if year is None else year
+    pinned = rid in SOURCES
+    if content is None:
+        content = read_source(rid, year, source_dir)
+    digest = sha(content)
+    if pinned and digest == SOURCES[rid][1]:
+        tables = parse_workbook(content, year, sheets_for(rid))
+        for sid, table in tables.items():
+            if sha(json_bytes(table)) != NORMALIZED[rid][sid]:
+                raise ValueError(f'Treasury worksheet {sid} no longer matches reviewed output')
+        return build(rid, year, digest, tables)
+    if pinned and not is_open(year):
+        raise ValueError(f'Treasury original {rid} changed; independent review required')
+    tables = parse_workbook(content, year, open_spec())
+    months = months_of(tables['dati'])
+    missing = sorted(set(previous_months or ()) - set(months), key=int)
+    if missing:
+        raise ValueError(f'Treasury {year} update dropped already published months {missing}; keeping previous copy')
+    return build(rid, year, digest, tables)
+
+
+def discover(catalog):
+    """Pinned resources plus any new yearly workbook the Treasury has added to the dataset."""
     ds = exactly_one(catalog['datasets'], 'id', DATASET, 'dataset')
     if (ds.get('license_id') not in ('CC0-1.0', 'cc-zero') or ds.get('private', False)
             or (ds.get('organization') or {}).get('name') != 'valsts-kase'):
         raise ValueError('Treasury revenue dataset is not verified public CC0')
-    result = {}
-    for rid in SOURCES:
-        res = exactly_one(ds['resources'], 'id', rid, 'resource')
-        if res.get('url') != source_url(rid) or res.get('format', '').upper() != 'XLSX':
-            raise ValueError('Treasury revenue official link or format changed')
+    found = {}
+    for res in ds.get('resources', []):
+        rid, url = res.get('id'), res.get('url') or ''
+        match = FILE_RE.search(url)
+        if rid in SOURCES:
+            year = SOURCES[rid][0]
+            if url != source_url(rid) or res.get('format', '').upper() != 'XLSX':
+                log(f'::warning::Treasury revenue {year}: official link or format changed; skipped', flush=True)
+                continue
+        elif match and isinstance(rid, str) and url == source_url(rid, match.group(1)) \
+                and res.get('format', '').upper() == 'XLSX':
+            year = match.group(1)
+            if any(y == year for y, *_ in SOURCES.values()) or not is_open(year):
+                continue  # Only genuinely new, current years are picked up automatically.
+            log(f'::notice::Treasury revenue: new yearly workbook {year} discovered ({rid})', flush=True)
+        else:
+            continue
         if res.get('local_preview') and res['local_preview'].get('previewKind') != KIND:
-            raise ValueError('Refusing to overwrite another Treasury preview')
-        result[rid] = res
-    return result
+            log(f'::warning::Refusing to overwrite another Treasury preview: {rid}', flush=True)
+            continue
+        found[rid] = (year, res)
+    return found
+
+
+def selected(catalog):
+    return {rid: res for rid, (_, res) in discover(catalog).items()}
+
+
+def published_copy(rid, year, prior):
+    """Verified copy of one workbook from the currently published site, or None."""
+    preview = (prior or {}).get('local_preview')
+    if not isinstance(preview, dict):
+        return None
+    digest = preview.get('sourceSha256')
+    if not isinstance(digest, str) or not re.fullmatch(r'[a-f0-9]{64}', digest):
+        raise ValueError('Published Treasury workbook has no valid source checksum')
+    pinned = rid in SOURCES and digest == SOURCES[rid][1]
+    meta = identity(rid, year, digest)
+    if any(preview.get(k) != v for k, v in meta.items()):
+        raise ValueError('Published Treasury workbook provenance mismatch')
+    timestamp(preview['convertedAt'])
+    pointers = preview.get('reportSheets')
+    if not isinstance(pointers, list) or [x.get('id') for x in pointers] != ['dati', 'ekk']:
+        raise ValueError('Incomplete previously published Treasury worksheets')
+    assets = {}
+    for p in pointers:
+        sid = p['id']
+        name = {'dati': 'DATI', 'ekk': 'EKK'}[sid]
+        digest = p.get('sha256', '')
+        if (p.get('name') != name or type(p.get('total')) is not int or not 0 < p['total'] <= MAX_ROWS
+                or not isinstance(digest, str) or not re.fullmatch(r'[a-f0-9]{64}', digest)
+                or p.get('path') != asset_path(rid, sid, digest)):
+            raise ValueError('Invalid pointer for previously published Treasury worksheet')
+        encoded = fetch_pages(p['path'], MAX_PREVIEW)
+        if len(encoded) > MAX_PREVIEW or sha(encoded) != digest:
+            raise ValueError('Published Treasury worksheet container checksum mismatch')
+        value = parse_json(encoded)
+        if any(value.get(k) != v for k, v in {**meta, 'schemaVersion': 1, 'resourceId': rid,
+                'reportSheet': sid, 'convertedAt': preview['convertedAt']}.items()):
+            raise ValueError('Published Treasury worksheet provenance mismatch')
+        tables = value.get('sheets')
+        if not isinstance(tables, list) or len(tables) != 1 or tables[0].get('total') != p['total']:
+            raise ValueError('Published Treasury worksheet differs from its pointer')
+        if pinned and sha(json_bytes(tables[0])) != NORMALIZED[rid][sid]:
+            raise ValueError('Published Treasury worksheet differs from its verified content')
+        assets[p['path']] = encoded
+    if preview.get('total') != sum(p['total'] for p in pointers):
+        raise ValueError('Incomplete previously published Treasury workbooks')
+    return {**preview, 'snapshotFallback': True}, assets
 
 
 def standby():
-    prior = selected(parse_json(fetch_pages('data/catalog.json', MAX_CATALOG)))
-    if not any(r.get('local_preview') for r in prior.values()):
-        return {}
+    """Verified published copies for every workbook that has one (kept for compatibility)."""
+    catalog = parse_json(fetch_pages('data/catalog.json', MAX_CATALOG))
     result = {}
-    for rid, res in prior.items():
-        preview = res.get('local_preview')
-        meta = identity(rid)
-        allowed = sheets_for(rid)
-        if (not isinstance(preview, dict) or any(preview.get(k) != v for k, v in meta.items())
-                or preview.get('total') != sum(v[-1] for v in allowed.values())):
-            raise ValueError('Incomplete previously published Treasury workbooks')
-        timestamp(preview['convertedAt'])
-        pointers = preview.get('reportSheets')
-        if not isinstance(pointers, list) or [x.get('id') for x in pointers] != list(allowed):
-            raise ValueError('Incomplete previously published Treasury worksheets')
-        assets = {}
-        for p in pointers:
-            sid = p['id']
-            name, _, count = allowed[sid]
-            digest = p.get('sha256', '')
-            if (p.get('name') != name or p.get('total') != count
-                    or not isinstance(digest, str) or not re.fullmatch(r'[a-f0-9]{64}', digest)
-                    or p.get('path') != asset_path(rid, sid, digest)):
-                raise ValueError('Invalid pointer for previously published Treasury worksheet')
-            encoded = fetch_pages(p['path'], MAX_PREVIEW)
-            if len(encoded) > MAX_PREVIEW or sha(encoded) != digest:
-                raise ValueError('Published Treasury worksheet container checksum mismatch')
-            value = parse_json(encoded)
-            if any(value.get(k) != v for k, v in {**meta, 'schemaVersion': 1, 'resourceId': rid,
-                    'reportSheet': sid, 'convertedAt': preview['convertedAt']}.items()):
-                raise ValueError('Published Treasury worksheet provenance mismatch')
-            tables = value.get('sheets')
-            if not isinstance(tables, list) or len(tables) != 1 or sha(json_bytes(tables[0])) != NORMALIZED[rid][sid]:
-                raise ValueError('Published Treasury worksheet differs from its verified content')
-            assets[p['path']] = encoded
-        result[rid] = ({**preview, 'snapshotFallback': True}, assets)
+    for rid, (year, res) in discover(catalog).items():
+        copy = published_copy(rid, year, res)
+        if copy:
+            result[rid] = copy
     return result
+
+
+def update_one(rid, year, prior, source_dir):
+    """Return (preview, assets) for one workbook, or None when it must be skipped."""
+    previous_months = ((prior or {}).get('local_preview') or {}).get('reportMonths')
+    closed = rid in SOURCES and not is_open(year)
+    if closed and source_dir is None and prior is not None:
+        # Incremental: a closed historical year is reused from the published site, not re-read.
+        try:
+            copy = published_copy(rid, year, prior)
+            if copy:
+                preview, assets = copy
+                preview.pop('snapshotFallback', None)
+                return preview, assets
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            log(f'::warning::Treasury revenue {year}: published copy not reusable ({exc}); re-reading source', flush=True)
+    try:
+        content = read_source(rid, year, source_dir)
+        prior_digest = ((prior or {}).get('local_preview') or {}).get('sourceSha256')
+        if source_dir is None and prior is not None and sha(content) == prior_digest:
+            # Unchanged since the last publication: keep that copy and its conversion time.
+            try:
+                copy = published_copy(rid, year, prior)
+                if copy:
+                    copy[0].pop('snapshotFallback', None)
+                    log(f'Treasury revenue {year}: unchanged, reusing published copy', flush=True)
+                    return copy
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                log(f'::warning::Treasury revenue {year}: published copy not reusable ({exc})', flush=True)
+        return fresh(rid, source_dir, year, previous_months=previous_months, content=content)
+    except (OSError, ValueError, KeyError, IndexError, zipfile.BadZipFile, ET.ParseError) as exc:
+        if source_dir is not None:
+            raise
+        reason = 'unavailable' if transient(exc) or isinstance(exc, OSError) else 'failed checks'
+        log(f'::warning::Treasury revenue {year} ({rid}) not refreshed, {reason}: {exc}', flush=True)
+    try:
+        copy = published_copy(rid, year, prior)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        log(f'::warning::Treasury revenue {year}: no verified published copy ({exc}); skipped', flush=True)
+        return None
+    if copy is None:
+        log(f'::warning::Treasury revenue {year}: nothing published yet; skipped this run', flush=True)
+    return copy
 
 
 def sync(source_dir=None, *, root=None, allow_standby=False):
     public = (ROOT if root is None else Path(root)) / 'public'
     cp = public / 'data/catalog.json'
     catalog = json.loads(cp.read_bytes())
-    resources = selected(catalog)
-    try:
+    found = discover(catalog)
+    resources = {rid: res for rid, (_, res) in found.items()}
+    if not allow_standby or source_dir is not None:
+        # Strict/offline mode: every workbook must convert, otherwise nothing is written.
+        if set(SOURCES) - set(found):
+            raise ValueError('Treasury revenue official link or format changed')
+        results = {rid: fresh(rid, source_dir, year) for rid, (year, _) in found.items()}
+    else:
+        prior = {}
+        try:
+            published = parse_json(fetch_pages('data/catalog.json', MAX_CATALOG))
+            prior = {rid: res for rid, (_, res) in discover(published).items()}
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            log(f'::warning::Published site catalogue unavailable ({exc}); downloading every source', flush=True)
         with ThreadPoolExecutor(max_workers=3) as pool:
-            results = dict(zip(SOURCES, pool.map(lambda rid: fresh(rid, source_dir), SOURCES)))
-    except (OSError, ValueError, KeyError, IndexError, zipfile.BadZipFile, ET.ParseError) as exc:
-        if not allow_standby or source_dir is not None:
-            raise
-        print(f'::warning::Treasury revenue originals did not pass refresh: {exc}', flush=True)
-        results = standby()
+            done = pool.map(lambda item: (item[0], update_one(item[0], item[1][0], prior.get(item[0]), None)),
+                            found.items())
+            results = {rid: value for rid, value in done if value is not None}
         if not results:
-            print('::warning::No previous revenue preview group; keeping all other site data.', flush=True)
+            log('::warning::No Treasury revenue workbooks available; keeping all other site data.', flush=True)
             return {}
     created, keep = [], set()
     try:
@@ -314,11 +455,11 @@ def sync(source_dir=None, *, root=None, allow_standby=False):
     except Exception:
         cleanup_created(created)
         raise
-    for rid in SOURCES:
+    for rid in found:
         for entry in (public / DIR).glob(f'{rid}-*-v1-*.json'):
             if entry.relative_to(public).as_posix() not in keep:
                 entry.unlink(missing_ok=True)
-    print(f'Treasury revenue originals: {len(results)}, worksheets: {len(keep)}, rows: '
+    log(f'Treasury revenue originals: {len(results)}, worksheets: {len(keep)}, rows: '
           f'{sum(p["total"] for p, _ in results.values())}', flush=True)
     return {rid: preview for rid, (preview, _) in results.items()}
 

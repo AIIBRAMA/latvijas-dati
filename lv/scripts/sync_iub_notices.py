@@ -10,6 +10,8 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from net import with_retry
+
 from budget_estimate_fallback import fetch_pages
 from publish_budget_estimates import atomic_bytes
 
@@ -38,6 +40,7 @@ def day_url(day):
     return f'{ORIGIN}/data/notice/{day:%Y/%m/%d-%m-%Y}.json'
 
 
+@with_retry(attempts=2)
 def download(day):
     url = day_url(day)
     req = urllib.request.Request(url, headers={'User-Agent': 'LatvijasDatiExplorer/1.1'})

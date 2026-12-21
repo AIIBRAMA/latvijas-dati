@@ -70,7 +70,9 @@ class Tests(unittest.TestCase):
         self.assertNotIn('currency', m.identity(rid))
         v = ['Rīga', '0010000', '1', '2', '0', '0', '2', '7.7188489999999996', '31.12.2013.']
         m.validate_scope(m.RAIM, 'Sheet1', None, None, v)
-        for i, bad in ((1, '10000'), (8, '31.12.2026.'), (8, '2013-12-31')):
+        # Later year-ends are accepted (the file grows yearly); coverage is checked per file.
+        m.validate_scope(m.RAIM, 'Sheet1', None, None, v[:8] + ['31.12.2026.'])
+        for i, bad in ((1, '10000'), (8, '31.12.2008.'), (8, '2013-12-31')):
             altered = v[:]
             altered[i] = bad
             with self.assertRaises(ValueError):
@@ -78,7 +80,7 @@ class Tests(unittest.TestCase):
 
     def test_first_outage_preserves_catalog_and_subsequent_mixed_group_fails(self):
         empty_catalog = m.json_bytes(CATALOG)
-        with tempfile.TemporaryDirectory() as tmp, patch.object(m, 'fresh', side_effect=TimeoutError):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(m, 'download', side_effect=TimeoutError):
             root = Path(tmp)
             cp = root / 'public/data/catalog.json'
             cp.parent.mkdir(parents=True)
@@ -89,8 +91,10 @@ class Tests(unittest.TestCase):
             bad = json.loads(empty_catalog)
             selected = m.selected(bad)
             selected[MODERN]['local_preview'] = m.identity(MODERN)
-            with patch.object(m, 'fetch_pages', return_value=m.json_bytes(bad)), self.assertRaises(ValueError):
-                m.sync(root=root, allow_standby=True)
+            # A file that cannot be refreshed and has no published copy is skipped on its own;
+            # the run continues and the catalogue is left untouched.
+            with patch.object(m, 'fetch_pages', return_value=m.json_bytes(bad)):
+                self.assertEqual(m.sync(root=root, allow_standby=True), {})
             self.assertEqual(cp.read_bytes(), empty_catalog)
 
     def test_unexpected_source_change_cannot_publish_during_standalone_run(self):
@@ -101,7 +105,7 @@ class Tests(unittest.TestCase):
             before = m.json_bytes(CATALOG)
             cp.write_bytes(before)
             with self.assertRaisesRegex(ValueError, 'changed'):
-                m.sync(root=root)
+                m.sync(root=root)  # strict (manual) run never publishes an unreadable file
             self.assertEqual(cp.read_bytes(), before)
 
     def test_cross_source_prior_paths_rejected_before_fetch(self):
@@ -140,7 +144,7 @@ class Tests(unittest.TestCase):
             return blob
         with tempfile.TemporaryDirectory() as tmp, patch.object(m, 'SOURCES', {rid: source}), \
                 patch.object(m, 'NORMALIZED', {rid: {sid: m.sha(m.json_bytes(table))}}), \
-                patch.object(m, 'fresh', side_effect=ValueError('upstream changed')), \
+                patch.object(m, 'download', side_effect=ValueError('upstream changed')), \
                 patch.object(m, 'fetch_pages', side_effect=fetch):
             root = Path(tmp)
             cp = root / 'public/data/catalog.json'
@@ -150,3 +154,96 @@ class Tests(unittest.TestCase):
             self.assertTrue(result[rid]['snapshotFallback'])
             self.assertEqual((root / 'public' / p['path']).read_bytes(), blob)
             self.assertEqual(result[rid]['convertedAt'], time)
+
+
+def _cell_row(nr, values, numeric=()):
+    cells = []
+    for i, v in enumerate(values):
+        if v is None:
+            continue
+        letters, n = '', i + 1
+        while n:
+            n, r = divmod(n - 1, 26)
+            letters = chr(65 + r) + letters
+        if i in numeric:
+            cells.append(f'<c r="{letters}{nr}"><v>{v}</v></c>')
+        else:
+            cells.append(f'<c r="{letters}{nr}" t="inlineStr"><is><t>{v}</t></is></c>')
+    return f'<row r="{nr}">{"".join(cells)}</row>'
+
+
+def _workbook(sheets):
+    rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+    out = io.BytesIO()
+    import zipfile
+    with zipfile.ZipFile(out, 'w') as z:
+        z.writestr('xl/workbook.xml', f'<workbook xmlns="{URI}" xmlns:r="{rel}"><sheets>' + ''.join(
+            f'<sheet name="{name}" r:id="rId{i}"/>' for i, name in enumerate(sheets, 1)) + '</sheets></workbook>')
+        z.writestr('xl/_rels/workbook.xml.rels', '<Relationships>' + ''.join(
+            f'<Relationship Id="rId{i}" Target="worksheets/sheet{i}.xml"/>' for i in range(1, len(sheets) + 1))
+            + '</Relationships>')
+        for i, rows in enumerate(sheets.values(), 1):
+            z.writestr(f'xl/worksheets/sheet{i}.xml', f'<worksheet xmlns="{URI}"><sheetData>{"".join(rows)}</sheetData></worksheet>')
+    return out.getvalue()
+
+
+def execution_workbook(year, months):
+    headers = m.HEADERS[m.EXECUTION]
+    rows = [_cell_row(1, headers)]
+    for n, month in enumerate(months, 2):
+        v = ['x'] * len(headers)
+        v[0], v[1], v[2] = year, str(month), m.MONTH_LABELS[month - 1]
+        v[-13], v[-2], v[-1] = 'Izdevumi', 'Euro', '10.5'
+        rows.append(_cell_row(n, v, numeric=(len(headers) - 1,)))
+    ekk = [_cell_row(1, m.EKK_HEADERS), _cell_row(2, ['1000', 'K1000', 'Atlīdzība'])]
+    return _workbook({'AD': rows, 'EKK': ekk})
+
+
+def raim_workbook(last_year):
+    headers = m.HEADERS[m.RAIM]
+    rows = [_cell_row(1, headers)]
+    for n, year in enumerate(range(2009, last_year + 1), 2):
+        rows.append(_cell_row(n, ['Rīga', '0010000', '1', '2', '0', '0', '2', '7.5', f'31.12.{year}.'],
+                              numeric=(2, 3, 4, 5, 6, 7)))
+    return _workbook({'Sheet1': rows})
+
+
+OPEN_EXEC = next(k for k, v in m.SOURCES.items() if v[0] == m.EXECUTION and v[4] == '2026')
+RAIM_RID = next(k for k, v in m.SOURCES.items() if v[0] == m.RAIM)
+
+
+class OpenFileTests(unittest.TestCase):
+    def test_new_month_is_added_as_its_own_part(self):
+        content = execution_workbook('2026', [1, 1, 2, 11])
+        preview, assets = m.fresh(OPEN_EXEC, None, content=content,
+                                  previous={'reportSheets': [{'id': 'm01', 'month': '1'}]})
+        self.assertEqual([p['id'] for p in preview['reportSheets']], ['m01', 'm02', 'm11', 'ekk'])
+        self.assertEqual([p.get('month') for p in preview['reportSheets']], ['1', '2', '11', None])
+        self.assertEqual(preview['total'], 5)
+        self.assertEqual(preview['sourceSha256'], m.sha(content))
+        self.assertEqual(len(assets), 4)
+
+    def test_update_that_loses_a_published_month_is_rejected(self):
+        content = execution_workbook('2026', [1, 2])
+        previous = {'reportSheets': [{'id': 'm01', 'month': '1'}, {'id': 'm03', 'month': '3'}]}
+        with self.assertRaisesRegex(ValueError, r"dropped already published months \['3'\]"):
+            m.fresh(OPEN_EXEC, None, content=content, previous=previous)
+
+    def test_wrong_year_or_month_label_still_rejected(self):
+        with self.assertRaisesRegex(ValueError, 'year, month'):
+            m.fresh(OPEN_EXEC, None, content=execution_workbook('2025', [1]))
+
+    def test_raim_grows_with_new_year_end(self):
+        preview, _ = m.fresh(RAIM_RID, None, content=raim_workbook(2026),
+                             previous={'reportScope': {'from': '2009', 'through': '2025'}, 'reportSheets': []})
+        self.assertEqual(preview['reportScope'], {'from': '2009', 'through': '2026'})
+        with self.assertRaisesRegex(ValueError, 'dropped already published years'):
+            m.fresh(RAIM_RID, None, content=raim_workbook(2024),
+                    previous={'reportScope': {'from': '2009', 'through': '2025'}, 'reportSheets': []})
+
+    def test_closed_year_must_match_pins(self):
+        with patch.object(m, 'datetime') as clock:
+            clock.now.return_value.date.return_value = m.date(2030, 1, 1)
+            closed = next(k for k, v in m.SOURCES.items() if v[4] == '2025')
+            with self.assertRaisesRegex(ValueError, 'independent review'):
+                m.fresh(closed, None, content=execution_workbook('2025', [1]))

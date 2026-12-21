@@ -95,3 +95,27 @@ test('compensation plan version and real Gregorian date, exact currency and orig
     assert.throws(()=>validateWorkbook({...doc,reportSheet:actual.id},res,undefined,actual));
     assert.equal(MONTHS_LV[1], 'Februāris');
 });
+
+test('a newly published month appears automatically; months not in the file are not invented', () => {
+    const res = resourceFor(EXECUTION);
+    const sheets = res.local_preview.reportSheets;
+    sheets.splice(sheets.length - 1, 0, {...sheets[0], id: 'm11', month: '11',
+        path: `data/treasury-sheets/${rid}-m11-v1-${sha}.json`});
+    res.local_preview.total = sheets.length;
+    const list = localTreasurySheets(res);
+    assert.deepEqual(list.map((p) => p.month), [...monthIds, '11', undefined]);
+    const later = structuredClone(res);
+    later.local_preview.reportScope = {year: '2027'};
+    later.local_preview.reportSheets = later.local_preview.reportSheets.filter((p) => ['m01', 'ekk'].includes(p.id));
+    later.local_preview.total = 2;
+    assert.deepEqual(localTreasurySheets(later).map((p) => p.id), ['m01', 'ekk']);
+});
+
+test('RAIM period follows the published file', () => {
+    const res = resourceFor(RAIM);
+    res.local_preview.reportScope = {from: '2009', through: '2026'};
+    const [part] = localTreasurySheets(res);
+    assert.equal(reportPartLabel(part, res.local_preview), 'Pašvaldību saistības (2009–2026)');
+    res.local_preview.reportScope = {from: '2009', through: '20x6'};
+    assert.deepEqual(localTreasurySheets(res), []);
+});

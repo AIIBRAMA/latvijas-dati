@@ -26,18 +26,26 @@ export function monthlySheetList(preview) {
     const profile = preview?.reportProfile;
     const scope = preview?.reportScope;
     if (profile === RAIM) {
-        if (scope?.from !== '2009' || scope?.through !== '2025' || 'year' in scope) return [];
+        if (scope?.from !== '2009' || !/^\d{4}$/.test(scope?.through ?? '') || scope.through < '2025' || 'year' in scope) return [];
         return [{id: 'saistibas'}];
     }
-    if (!modes.has(profile) || !['2025', '2026'].includes(scope?.year) || 'from' in scope || 'through' in scope) return [];
-    const n = scope.year === '2025' ? 12 : 10;
-    const months = Array.from({length: n}, (_, i) => ({id: 'm' + String(i + 1).padStart(2, '0'), month: String(i + 1)}));
+    if (!modes.has(profile) || !/^\d{4}$/.test(scope?.year ?? '') || 'from' in scope || 'through' in scope) return [];
+    // Months come from the published file itself, so a newly added month appears automatically.
+    const ids = new Set((Array.isArray(preview.reportSheets) ? preview.reportSheets : []).map((s) => s?.id));
+    const months = Array.from({length: 12}, (_, i) => ({id: 'm' + String(i + 1).padStart(2, '0'), month: String(i + 1)}))
+        .filter(({id}) => ids.has(id));
+    if (!months.length) return [];
     return [...months, ...(profile === COMPENSATION ? [{id: 'plans', month: '#'}] : []), {id: 'ekk'}];
 }
 
-export function reportPartLabel(sheet) {
+export function raimPeriod(preview) {
+    const through = preview?.reportScope?.through;
+    return `2009–${/^\d{4}$/.test(through ?? '') ? through : '2025'}`;
+}
+
+export function reportPartLabel(sheet, preview) {
     if (sheet?.id === 'plans') return 'Gada plāna versijas (AD)';
-    if (sheet?.id === 'saistibas') return 'Pašvaldību saistības (2009–2025)';
+    if (sheet?.id === 'saistibas') return `Pašvaldību saistības (${raimPeriod(preview)})`;
     if (sheet?.id === 'ekk') return 'EKK kodu vārdnīca';
     return sheet?.month ? `${MONTHS_LV[Number(sheet.month) - 1]} (AD)` : sheet?.name;
 }
@@ -75,7 +83,10 @@ export function validMonthlyWorkbook(value, preview, part, readCell) {
             row.some((v, i) => v === null ? required(i) : !Number.isSafeInteger(v) || v < 0 || v >= sheet.fields[i].dictionary.length)) return true;
         const at = (i) => readCell(sheet, row, i);
         if (ekk) return profile === COMPENSATION && row[0] !== null; // Published source column is blank.
-        if (!monthly) return !/^\d{7}$/.test(at(1)) || !/^31\.12\.(?:2009|201[0-9]|202[0-5])\.$/.test(at(8));
+        if (!monthly) {
+            const end = /^31\.12\.(\d{4})\.$/.exec(at(8) ?? '');
+            return !/^\d{7}$/.test(at(1)) || !end || end[1] < '2009' || end[1] > scope.through;
+        }
         if (at(0) !== scope.year || at(index) !== part.month || at(index + 1) !==
             (part.month === '#' ? '#' : MONTHS_LV[Number(part.month) - 1]) || at(len - 2) !== 'Euro') return true;
         const cls = at(len - 13);
